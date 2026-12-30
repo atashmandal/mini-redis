@@ -4,9 +4,11 @@
 //! the log again. One thread owns the file and receives changes over a channel:
 //! clients never wait for the disk unless the channel is full.
 //!
-//! The thread hands changes to the operating system straight away, so they
-//! survive if this process dies. It asks for them to be forced onto the disk once
-//! a second, so a power cut can lose about the last second.
+//! The thread hands changes to the operating system as soon as it gets them, and
+//! asks for them to be forced onto the disk once a second. A client gets its reply
+//! without waiting for either. So if this process is killed, the changes still in
+//! the channel are lost, normally a few milliseconds' worth. If the power fails,
+//! about the last second is lost.
 
 use std::{
     ffi::OsString,
