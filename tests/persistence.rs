@@ -154,44 +154,44 @@ fn damage_in_the_middle_is_an_error_and_leaves_the_file_alone() {
 
 #[test]
 fn rewriting_under_load_loses_and_repeats_nothing() {
+    const WORKERS: usize = 4;
+    const LISTS: usize = 50;
     let log = TempLog::new();
-    let store = log.open();
+    // Many shards take longer to unlock, which gives a change more chance to slip through.
+    let store = Store::open(&log.0, 256).unwrap();
     let stop = AtomicBool::new(false);
-    let mut totals = Vec::new();
+    let key = |worker: usize, list: usize| b(&format!("{worker}:{list}"));
     thread::scope(|scope| {
-        let workers: Vec<_> = (0..4)
-            .map(|id| {
-                let (store, stop) = (&store, &stop);
-                scope.spawn(move || {
-                    let mut done = 0;
-                    while !stop.load(Ordering::Relaxed) {
-                        store.increment(&b("shared"), 1).unwrap();
-                        store.increment(&b(&format!("own{id}")), 1).unwrap();
-                        store
-                            .push(&b(&format!("list{id}")), End::Right, &[b("x")])
-                            .unwrap();
-                        done += 1;
+        for worker in 0..WORKERS {
+            let (store, stop) = (&store, &stop);
+            scope.spawn(move || {
+                // One lost or repeated push or pop leaves its list wrong for good.
+                for i in 0.. {
+                    let key = key(worker, i % LISTS);
+                    let item = b(&i.to_string());
+                    if store.push(&key, End::Right, &[item]).unwrap() > 5 {
+                        store.pop(&key, End::Left).unwrap();
                     }
-                    done
-                })
-            })
-            .collect();
-        for _ in 0..15 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+        }
+        for _ in 0..100 {
             store.rewrite_log().unwrap();
         }
         stop.store(true, Ordering::Relaxed);
-        totals.extend(workers.into_iter().map(|w| w.join().unwrap()));
     });
     store.flush_log();
 
     let restored = log.open();
-    let sum: usize = totals.iter().sum();
-    assert!(sum > 0);
-    assert_eq!(restored.get(&b("shared")), Ok(Some(b(&sum.to_string()))));
-    for (id, total) in totals.iter().enumerate() {
-        let own = restored.get(&b(&format!("own{id}")));
-        assert_eq!(own, Ok(Some(b(&total.to_string()))));
-        assert_eq!(restored.list_len(&b(&format!("list{id}"))), Ok(*total));
+    for worker in 0..WORKERS {
+        for list in 0..LISTS {
+            let key = key(worker, list);
+            let items = store.range(&key, 0, -1).unwrap();
+            assert_eq!(restored.range(&key, 0, -1), Ok(items), "{key:?}");
+        }
     }
 }
 
