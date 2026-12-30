@@ -1,5 +1,8 @@
 # shardis
 
+[![tests](https://github.com/atashmandal/shardis/actions/workflows/tests.yml/badge.svg)](https://github.com/atashmandal/shardis/actions/workflows/tests.yml)
+[![crates.io](https://img.shields.io/crates/v/shardis)](https://crates.io/crates/shardis)
+
 An in-memory key-value server in Rust that speaks the Redis protocol, so `redis-cli`
 and `redis-benchmark` work with it. Data survives a crash through an append-only log.
 
