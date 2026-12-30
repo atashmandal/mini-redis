@@ -36,6 +36,8 @@ const EVICTION_SAMPLES: u64 = 5;
 /// Estimated memory for a key besides its text and value: its places in the maps
 /// and what the allocator adds.
 const KEY_OVERHEAD: usize = 300;
+/// Estimated memory for an expiry, which is also kept in sorted order.
+const DEADLINE_OVERHEAD: usize = 80;
 /// Estimated memory for a list item besides its text.
 const ITEM_OVERHEAD: usize = 64;
 
@@ -183,9 +185,6 @@ impl Shard {
     /// Stores a text or an empty list, replacing any value.
     fn insert(&mut self, key: Bytes, value: Value, deadline: Option<Millis>) {
         self.remove(&key);
-        if let Some(at) = deadline {
-            self.deadlines.insert((at, key.clone()));
-        }
         let text = match &value {
             Value::Text(text) => text.len(),
             Value::List(_) => 0,
@@ -195,13 +194,16 @@ impl Shard {
         self.uses += 1;
         let entry = Entry {
             value,
-            deadline,
+            deadline: None,
             size,
             last_used: self.uses,
             slot: self.keys.len(),
         };
         self.keys.push(key.clone());
-        self.entries.insert(key, entry);
+        self.entries.insert(key.clone(), entry);
+        if deadline.is_some() {
+            self.set_deadline(&key, deadline);
+        }
     }
 
     fn remove(&mut self, key: &Bytes) -> bool {
@@ -231,9 +233,13 @@ impl Shard {
         let key = &self.keys[entry.slot];
         if let Some(at) = entry.deadline {
             self.deadlines.remove(&(at, key.clone()));
+            entry.size -= DEADLINE_OVERHEAD;
+            self.memory.fetch_sub(DEADLINE_OVERHEAD, Ordering::Relaxed);
         }
         if let Some(at) = deadline {
             self.deadlines.insert((at, key.clone()));
+            entry.size += DEADLINE_OVERHEAD;
+            self.memory.fetch_add(DEADLINE_OVERHEAD, Ordering::Relaxed);
         }
         entry.deadline = deadline;
         true
@@ -876,7 +882,12 @@ mod tests {
                     Value::Text(text) => text.len(),
                     Value::List(list) => list.iter().map(|i| i.len() + ITEM_OVERHEAD).sum(),
                 };
-                assert_eq!(entry.size, KEY_OVERHEAD + key.len() + value, "{key:?}");
+                let expiry = entry.deadline.map_or(0, |_| DEADLINE_OVERHEAD);
+                assert_eq!(
+                    entry.size,
+                    KEY_OVERHEAD + key.len() + value + expiry,
+                    "{key:?}"
+                );
                 total += entry.size;
             }
             assert_eq!(shard.deadlines.len(), with_deadline);
