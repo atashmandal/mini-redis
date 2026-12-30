@@ -1,0 +1,21 @@
+[package]
+name = "mini-redis"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "A small in-memory key-value server that speaks the Redis protocol"
+publish = false
+
+[dependencies]
+bytes = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
