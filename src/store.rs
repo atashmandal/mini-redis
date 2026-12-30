@@ -478,13 +478,21 @@ impl Store {
         true
     }
 
-    /// Evicts a key from a random shard that has any. Returns `false` if all are empty.
+    /// Evicts a key from the fuller of two random shards. Returns `false` if all are empty.
+    ///
+    /// With a single random shard, nothing would keep the shards the same size. Some would
+    /// slowly drain, and keys in them would be evicted although they are used often.
     fn evict_one(&self) -> bool {
         let turn = self.evictions.fetch_add(1, Ordering::Relaxed);
         // Hashing with a secret seed gives numbers that are random enough here.
         let random = |i: u64| self.hasher.hash_one((turn, i));
         let count = self.shards.len();
-        let first = usize::try_from(random(EVICTION_SAMPLES) % count as u64).unwrap_or(0);
+        // The first random numbers are for choosing the key.
+        let random_shard =
+            |i| usize::try_from(random(EVICTION_SAMPLES + i) % count as u64).unwrap_or(0);
+        let size = |index: usize| lock(&self.shards[index]).keys.len();
+        let (one, other) = (random_shard(0), random_shard(1));
+        let first = if size(one) >= size(other) { one } else { other };
         for offset in 0..count {
             let mut shard = lock(&self.shards[(first + offset) % count]);
             if let Some(key) = shard.eviction_candidate(random) {
@@ -1219,6 +1227,26 @@ mod tests {
             store.len() > 300,
             "evicted far more than needed: {}",
             store.len()
+        );
+    }
+
+    #[test]
+    fn eviction_does_not_drain_some_shards() {
+        let mut store = Store::in_memory(16);
+        store.limit_memory(MemoryLimit {
+            bytes: 1_600 * (KEY_OVERHEAD + 10),
+            eviction: Eviction::LeastRecentlyUsed,
+        });
+        for i in 0..100_000 {
+            assert!(store.make_room());
+            store.set(&Bytes::from(format!("k{i}")), &b("v"), None, None);
+        }
+        let sizes: Vec<_> = store.shards.iter().map(|s| lock(s).keys.len()).collect();
+        let average = store.len() / sizes.len();
+        // A key in a small shard has few others to be compared with, so it is evicted too soon.
+        assert!(
+            sizes.iter().all(|&size| size > average / 2),
+            "an average of {average}, but {sizes:?}"
         );
     }
 

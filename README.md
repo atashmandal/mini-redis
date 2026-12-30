@@ -62,8 +62,9 @@ flowchart LR
   prevent a deadlock.
 - **Memory limit.** All data is held in memory, with no limit unless `--max-memory` is set. When
   it is full, the server either refuses commands that store more (`noeviction`, the default)
-  or removes keys (`allkeys-lru`). To pick one, it compares five random keys in a random shard
-  and removes the least recently used, so it does not have to keep every key in order of use.
+  or removes keys (`allkeys-lru`). To pick one, it takes the
+  fuller of two random shards, compares five random keys in it and removes the least recently
+  used. So it does not have to keep every key in order of use.
 - **Slow subscribers** are disconnected after 1,024 waiting messages, so they cannot use
   up the server's memory.
 
