@@ -2,9 +2,10 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use common::{Client, start};
+use common::{Client, serve, start};
+use mini_redis::store::{Eviction, MemoryLimit, Store};
 
 const NIL: &str = "$-1\r\n";
 const OK: &str = "+OK\r\n";
@@ -204,4 +205,26 @@ async fn wrong_type_is_an_error_and_changes_nothing() {
     c.check("LLEN l", ":1\r\n").await;
     c.check("SET l now-a-string", OK).await;
     c.check("TYPE l", "+string\r\n").await;
+}
+
+#[tokio::test]
+async fn full_memory_refuses_only_commands_that_store_more() {
+    const FULL: &str = "-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+    let mut store = Store::in_memory(4);
+    store.limit_memory(MemoryLimit {
+        bytes: 1,
+        eviction: Eviction::Never,
+    });
+    let mut c = Client::connect(serve(Arc::new(store)).await).await;
+    // The first one fits, because the store is empty when it arrives.
+    c.check("RPUSH l a b", ":2\r\n").await;
+    for command in ["SET k v", "INCR n", "RPUSH l c", "LPUSH l c"] {
+        c.check(command, FULL).await;
+    }
+    c.check("LLEN l", ":2\r\n").await;
+    c.check("EXPIRE l 100", ":1\r\n").await;
+    c.check("PERSIST l", ":1\r\n").await;
+    c.check("LPOP l", "$1\r\na\r\n").await;
+    c.check("DEL l", ":1\r\n").await;
+    c.check("SET k v", OK).await;
 }

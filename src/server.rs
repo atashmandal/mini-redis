@@ -189,6 +189,9 @@ impl Session {
             Command::Data(command) if command.is_write() && !self.store.is_writable() => {
                 Reply::Error("MISCONF cannot write to the append-only log".to_owned())
             }
+            Command::Data(command) if command.may_grow() && !self.store.make_room() => {
+                Reply::Error("OOM command not allowed when used memory > 'maxmemory'.".to_owned())
+            }
             Command::Data(command) => command.execute(&self.store),
         };
         reply.encode(output);

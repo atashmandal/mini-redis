@@ -275,6 +275,12 @@ impl DataCommand {
         }
     }
 
+    /// Returns whether the command can store more data than before.
+    #[must_use]
+    pub fn may_grow(&self) -> bool {
+        matches!(self, Self::Set { .. } | Self::IncrBy(..) | Self::Push(..))
+    }
+
     /// Runs the command.
     ///
     /// Commands on several keys handle them one at a time, so another client may

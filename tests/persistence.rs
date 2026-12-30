@@ -19,7 +19,7 @@ use std::{
 
 use bytes::Bytes;
 use common::Client;
-use mini_redis::store::{End, Expiry, Store, TimeToLive};
+use mini_redis::store::{End, Eviction, Expiry, MemoryLimit, Store, TimeToLive};
 
 /// A log in its own folder, deleted when the test ends.
 struct TempLog(PathBuf);
@@ -193,6 +193,33 @@ fn rewriting_under_load_loses_and_repeats_nothing() {
             assert_eq!(restored.range(&key, 0, -1), Ok(items), "{key:?}");
         }
     }
+}
+
+#[test]
+fn evicted_keys_stay_gone_after_a_restart() {
+    let log = TempLog::new();
+    let mut store = log.open();
+    store.limit_memory(MemoryLimit {
+        bytes: 20_000,
+        eviction: Eviction::LeastRecentlyUsed,
+    });
+    thread::scope(|scope| {
+        for worker in 0..4 {
+            let store = &store;
+            scope.spawn(move || {
+                for i in 0..500 {
+                    assert!(store.make_room());
+                    store.set(&b(&format!("{worker}:{i}")), &b("v"), None, None);
+                }
+            });
+        }
+    });
+    assert!(store.len() < 2_000);
+    store.flush_log();
+
+    let restored = log.open();
+    assert_eq!(restored.len(), store.len());
+    assert_eq!(restored.memory_used(), store.memory_used());
 }
 
 /// The real program, killed without warning when dropped.

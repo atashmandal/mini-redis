@@ -12,7 +12,10 @@ use std::{
     hash::{BuildHasher, RandomState},
     io,
     path::Path,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -26,6 +29,15 @@ use crate::{
 
 /// How many expired keys to remove before letting other clients use the shard.
 const PURGE_BATCH: usize = 256;
+
+/// How many random keys to compare when choosing one to evict. Same as Redis.
+const EVICTION_SAMPLES: u64 = 5;
+
+/// Estimated memory for a key besides its text and value: its places in the maps
+/// and what the allocator adds.
+const KEY_OVERHEAD: usize = 300;
+/// Estimated memory for a list item besides its text.
+const ITEM_OVERHEAD: usize = 64;
 
 /// A point in time, in milliseconds since 1970.
 pub type Millis = u64;
@@ -91,6 +103,24 @@ impl fmt::Display for StoreError {
 
 impl Error for StoreError {}
 
+/// What to do when the memory limit is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eviction {
+    /// Refuse to store more.
+    Never,
+    /// Remove keys that have not been used recently.
+    LeastRecentlyUsed,
+}
+
+/// How much memory the data may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLimit {
+    /// The limit in bytes.
+    pub bytes: usize,
+    /// What to do when it is reached.
+    pub eviction: Eviction,
+}
+
 /// Whether the log can be rewritten now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogState {
@@ -112,25 +142,66 @@ enum Value {
 struct Entry {
     value: Value,
     deadline: Option<Millis>,
+    /// Estimated memory used, in bytes.
+    size: usize,
+    /// The shard's `uses` when this key was last used. Lower means longer ago.
+    last_used: u64,
+    /// Where this key is in the shard's `keys`.
+    slot: usize,
 }
 
 /// One slice of the keys.
 ///
-/// `deadlines` holds exactly the keys that have a deadline, soonest first, so
-/// finding expired keys does not need a scan. Only the methods here change it.
-#[derive(Debug, Default)]
+/// - `deadlines` holds exactly the keys that have a deadline, soonest first, so
+///   finding expired keys does not need a scan.
+/// - `keys` holds every key once, in no fixed order, because a `HashMap` cannot
+///   pick a random key quickly.
+///
+/// Only the methods here change these.
+#[derive(Debug)]
 struct Shard {
     entries: HashMap<Bytes, Entry>,
     deadlines: BTreeSet<(Millis, Bytes)>,
+    keys: Vec<Bytes>,
+    /// Counts uses of any key in this shard.
+    uses: u64,
+    /// Estimated memory used by all shards together.
+    memory: Arc<AtomicUsize>,
 }
 
 impl Shard {
+    fn new(memory: Arc<AtomicUsize>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            deadlines: BTreeSet::new(),
+            keys: Vec::new(),
+            uses: 0,
+            memory,
+        }
+    }
+
+    /// Stores a text or an empty list, replacing any value.
     fn insert(&mut self, key: Bytes, value: Value, deadline: Option<Millis>) {
         self.remove(&key);
         if let Some(at) = deadline {
             self.deadlines.insert((at, key.clone()));
         }
-        self.entries.insert(key, Entry { value, deadline });
+        let text = match &value {
+            Value::Text(text) => text.len(),
+            Value::List(_) => 0,
+        };
+        let size = KEY_OVERHEAD + key.len() + text;
+        self.memory.fetch_add(size, Ordering::Relaxed);
+        self.uses += 1;
+        let entry = Entry {
+            value,
+            deadline,
+            size,
+            last_used: self.uses,
+            slot: self.keys.len(),
+        };
+        self.keys.push(key.clone());
+        self.entries.insert(key, entry);
     }
 
     fn remove(&mut self, key: &Bytes) -> bool {
@@ -140,20 +211,63 @@ impl Shard {
         if let Some(at) = entry.deadline {
             self.deadlines.remove(&(at, key.clone()));
         }
+        self.keys.swap_remove(entry.slot);
+        // The last key was moved into the gap.
+        if let Some(moved) = self.keys.get(entry.slot) {
+            if let Some(moved) = self.entries.get_mut(moved) {
+                moved.slot = entry.slot;
+            }
+        }
+        self.memory.fetch_sub(entry.size, Ordering::Relaxed);
         true
     }
 
     /// Returns `false` if the key does not exist.
     fn set_deadline(&mut self, key: &Bytes, deadline: Option<Millis>) -> bool {
-        let Some(entry) = self.entries.remove(key) else {
+        let Some(entry) = self.entries.get_mut(key) else {
             return false;
         };
+        // The stored copy, because `key` may share a client's whole request buffer.
+        let key = &self.keys[entry.slot];
         if let Some(at) = entry.deadline {
             self.deadlines.remove(&(at, key.clone()));
         }
-        // Copied, because `key` may share a client's whole request buffer.
-        self.insert(Bytes::copy_from_slice(key), entry.value, deadline);
+        if let Some(at) = deadline {
+            self.deadlines.insert((at, key.clone()));
+        }
+        entry.deadline = deadline;
         true
+    }
+
+    /// Records that a list gained items holding `text` bytes in total.
+    fn list_grew(&mut self, key: &Bytes, items: usize, text: usize) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            let added = items * ITEM_OVERHEAD + text;
+            entry.size += added;
+            self.memory.fetch_add(added, Ordering::Relaxed);
+        }
+    }
+
+    /// Records that a list lost an item holding `text` bytes.
+    fn list_shrank(&mut self, key: &Bytes, text: usize) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            let removed = ITEM_OVERHEAD + text;
+            entry.size -= removed;
+            self.memory.fetch_sub(removed, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the least recently used of a few keys, chosen by `random`.
+    fn eviction_candidate(&self, random: impl Fn(u64) -> u64) -> Option<Bytes> {
+        let count = self.keys.len() as u64;
+        (0..EVICTION_SAMPLES)
+            .filter_map(|i| {
+                let index = usize::try_from(random(i).checked_rem(count)?).ok()?;
+                let key = self.keys.get(index)?;
+                Some((self.entries.get(key)?.last_used, key))
+            })
+            .min_by_key(|(last_used, _)| *last_used)
+            .map(|(_, key)| key.clone())
     }
 
     fn list(&self, key: &Bytes) -> Result<Option<&VecDeque<Bytes>>, StoreError> {
@@ -179,6 +293,10 @@ pub struct Store {
     hasher: RandomState,
     clock: Box<dyn Fn() -> Millis + Send + Sync>,
     log: Option<Log>,
+    memory: Arc<AtomicUsize>,
+    limit: Option<MemoryLimit>,
+    /// Keys evicted so far. Also makes each choice of random keys different.
+    evictions: AtomicU64,
 }
 
 impl fmt::Debug for Store {
@@ -202,11 +320,17 @@ impl Store {
 
     fn with_clock(shards: usize, clock: impl Fn() -> Millis + Send + Sync + 'static) -> Self {
         assert!(shards > 0, "a store needs at least one shard");
+        let memory = Arc::new(AtomicUsize::new(0));
         Self {
-            shards: (0..shards).map(|_| Mutex::default()).collect(),
+            shards: (0..shards)
+                .map(|_| Mutex::new(Shard::new(Arc::clone(&memory))))
+                .collect(),
             hasher: RandomState::new(),
             clock: Box::new(clock),
             log: None,
+            memory,
+            limit: None,
+            evictions: AtomicU64::new(0),
         }
     }
 
@@ -235,6 +359,55 @@ impl Store {
         store.clock = Box::new(system_time);
         store.log = Some(Log::open(path)?);
         Ok(store)
+    }
+
+    /// Limits how much memory the data may use. Without this there is no limit.
+    ///
+    /// The limit takes effect at the next [`Store::make_room`]. The size is an
+    /// estimate, and leaves out network buffers and the copy made by
+    /// [`Store::rewrite_log`].
+    pub fn limit_memory(&mut self, limit: MemoryLimit) {
+        self.limit = Some(limit);
+    }
+
+    /// Returns the estimated memory used by the data, in bytes.
+    pub fn memory_used(&self) -> usize {
+        self.memory.load(Ordering::Relaxed)
+    }
+
+    /// Gets back under the memory limit, evicting keys if that is allowed.
+    ///
+    /// Call this before storing more. Returns `false` if there is no room. Like
+    /// Redis, it does not know the size of what comes next, so that one change
+    /// may go over the limit.
+    pub fn make_room(&self) -> bool {
+        let Some(limit) = self.limit else {
+            return true;
+        };
+        while self.memory_used() > limit.bytes {
+            if limit.eviction == Eviction::Never || !self.evict_one() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Evicts a key from a random shard that has any. Returns `false` if all are empty.
+    fn evict_one(&self) -> bool {
+        let turn = self.evictions.fetch_add(1, Ordering::Relaxed);
+        // Hashing with a secret seed gives numbers that are random enough here.
+        let random = |i: u64| self.hasher.hash_one((turn, i));
+        let count = self.shards.len();
+        let first = usize::try_from(random(EVICTION_SAMPLES) % count as u64).unwrap_or(0);
+        for offset in 0..count {
+            let mut shard = lock(&self.shards[(first + offset) % count]);
+            if let Some(key) = shard.eviction_candidate(random) {
+                shard.remove(&key);
+                self.record(&[b"DEL", &key]);
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns the text at `key`.
@@ -369,6 +542,7 @@ impl Store {
             }
         }
         let len = list.len();
+        shard.list_grew(key, items.len(), items.iter().map(Bytes::len).sum());
 
         let name: &[u8] = match end {
             End::Left => b"LPUSH",
@@ -394,7 +568,9 @@ impl Store {
             End::Left => (list.pop_front(), b"LPOP"),
             End::Right => (list.pop_back(), b"RPOP"),
         };
-        if list.is_empty() {
+        let empty = list.is_empty();
+        shard.list_shrank(key, item.as_ref().map_or(0, Bytes::len));
+        if empty {
             shard.remove(key);
         }
         self.record(&[name, key]);
@@ -553,13 +729,20 @@ impl Store {
         })
     }
 
-    /// Locks the shard that owns `key`, first removing the key if it has expired.
+    /// Locks the shard that owns `key`, and counts this as a use of the key.
+    ///
+    /// Removes the key first if it has expired.
     fn shard(&self, key: &Bytes) -> MutexGuard<'_, Shard> {
         let count = self.shards.len() as u64;
         let index = usize::try_from(self.hasher.hash_one(key) % count)
             .expect("the index is smaller than the shard count");
         let mut shard = lock(&self.shards[index]);
-        let deadline = shard.entries.get(key).and_then(|entry| entry.deadline);
+        shard.uses += 1;
+        let now_used = shard.uses;
+        let deadline = shard.entries.get_mut(key).and_then(|entry| {
+            entry.last_used = now_used;
+            entry.deadline
+        });
         if deadline.is_some_and(|at| at <= (self.clock)()) {
             shard.remove(key);
             self.record(&[b"DEL", key]);
@@ -617,11 +800,6 @@ pub(crate) fn parse_integer(text: &[u8]) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
-
     use super::*;
 
     fn b(text: &'static str) -> Bytes {
@@ -679,6 +857,99 @@ mod tests {
         time.store(1_010, Ordering::Relaxed);
         assert_eq!(store.purge_expired(), 0);
         assert_eq!(store.len(), 4);
+    }
+
+    /// Checks that everything a shard keeps about its keys agrees with the keys.
+    fn assert_consistent(store: &Store) {
+        let mut total = 0;
+        for shard in &store.shards {
+            let shard = lock(shard);
+            assert_eq!(shard.keys.len(), shard.entries.len());
+            let mut with_deadline = 0;
+            for (key, entry) in &shard.entries {
+                assert_eq!(shard.keys[entry.slot], key);
+                if let Some(at) = entry.deadline {
+                    with_deadline += 1;
+                    assert!(shard.deadlines.contains(&(at, key.clone())));
+                }
+                let value = match &entry.value {
+                    Value::Text(text) => text.len(),
+                    Value::List(list) => list.iter().map(|i| i.len() + ITEM_OVERHEAD).sum(),
+                };
+                assert_eq!(entry.size, KEY_OVERHEAD + key.len() + value, "{key:?}");
+                total += entry.size;
+            }
+            assert_eq!(shard.deadlines.len(), with_deadline);
+        }
+        assert_eq!(store.memory_used(), total);
+    }
+
+    #[test]
+    fn bookkeeping_stays_correct_through_every_kind_of_change() {
+        let (mut store, time) = store_at(1_000);
+        let mut random = 1_u64;
+        for step in 0..20_000_u64 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let key = Bytes::from(format!("k{}", random % 60));
+            let text = Bytes::from("x".repeat(usize::try_from(random >> 60).unwrap()));
+            let soon = Expiry::In(i64::try_from(random >> 56).unwrap());
+            // Errors for the wrong type are expected, and must change nothing.
+            match (random >> 20) % 12 {
+                0 => drop(store.set(&key, &text, None, None)),
+                1 => drop(store.set(&key, &text, Some(soon), None)),
+                2 => drop(store.delete(&key)),
+                3 => drop(store.increment(&key, 7)),
+                4 => drop(store.expire(&key, soon)),
+                5 => drop(store.persist(&key)),
+                6 | 7 => drop(store.push(&key, End::Left, &[text.clone(), text])),
+                8 | 9 => drop(store.pop(&key, End::Right)),
+                10 => drop(store.evict_one()),
+                _ => drop(store.purge_expired()),
+            }
+            time.fetch_add(1, Ordering::Relaxed);
+            if step % 100 == 0 {
+                assert_consistent(&store);
+            }
+        }
+        assert_consistent(&store);
+        assert!(!store.is_empty());
+        store.limit_memory(MemoryLimit {
+            bytes: 0,
+            eviction: Eviction::LeastRecentlyUsed,
+        });
+        assert!(store.make_room());
+        assert_eq!((store.len(), store.memory_used()), (0, 0));
+        assert_consistent(&store);
+    }
+
+    #[test]
+    fn eviction_keeps_recently_used_keys_and_the_limit() {
+        let (mut store, _) = store_at(1);
+        let limit = 400 * (KEY_OVERHEAD + 10);
+        store.limit_memory(MemoryLimit {
+            bytes: limit,
+            eviction: Eviction::LeastRecentlyUsed,
+        });
+        let popular: Vec<_> = (0..20).map(|i| Bytes::from(format!("hot{i}"))).collect();
+        for key in &popular {
+            store.set(key, &b("v"), None, None);
+        }
+        for i in 0..5_000 {
+            assert!(store.make_room());
+            assert!(store.memory_used() <= limit);
+            store.set(&Bytes::from(format!("cold{i}")), &b("v"), None, None);
+            assert!(store.get(&popular[i % popular.len()]).is_ok());
+        }
+        let kept = popular.iter().filter(|key| store.exists(key)).count();
+        // Choosing from a random sample may rarely evict a popular key.
+        assert!(kept >= 18, "only {kept} of 20 popular keys were kept");
+        assert!(
+            store.len() > 300,
+            "evicted far more than needed: {}",
+            store.len()
+        );
     }
 
     #[test]
