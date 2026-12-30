@@ -78,6 +78,11 @@ impl Client {
         String::from_utf8(line).expect("text reply")
     }
 
+    /// Cuts the connection without the usual goodbye, like a program that crashed.
+    pub fn reset(self) {
+        self.0.set_zero_linger().expect("linger");
+    }
+
     /// Reads until the server closes the connection.
     pub async fn read_to_close(&mut self) -> String {
         let mut got = Vec::new();

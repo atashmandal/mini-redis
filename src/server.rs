@@ -41,8 +41,11 @@ async fn accept_clients(listener: &TcpListener, store: &Arc<Store>) {
                     subscriber: None,
                 };
                 tokio::spawn(async move {
-                    if let Err(error) = serve_client(stream, session).await {
-                        eprintln!("client {address}: {error}");
+                    match serve_client(stream, session).await {
+                        Err(error) if !is_disconnect(&error) => {
+                            eprintln!("client {address}: {error}");
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -53,6 +56,19 @@ async fn accept_clients(listener: &TcpListener, store: &Arc<Store>) {
             }
         }
     }
+}
+
+/// Whether a client left without closing the connection properly.
+///
+/// That is normal: programs crash, and `redis-cli` on Windows always does it.
+fn is_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
 }
 
 async fn maintain(store: &Arc<Store>) {
