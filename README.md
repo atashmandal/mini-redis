@@ -1,0 +1,77 @@
+# mini-redis
+
+An in-memory key-value server in Rust that speaks the Redis protocol, so `redis-cli`
+and `redis-benchmark` work with it. Data survives a crash through an append-only log.
+
+```bash
+cargo run --release              # listens on 127.0.0.1:6380
+redis-cli -p 6380 SET greeting hello EX 60
+redis-cli -p 6380 GET greeting
+```
+
+Options: `--port`, `--shards`, `--log <file>`, `--no-log`. See `--help`.
+
+## Commands
+
+| Group | Commands |
+|---|---|
+| Strings | `GET`, `SET` (`EX`, `PX`, `PXAT`, `NX`, `XX`), `INCR`, `DECR`, `INCRBY`, `DECRBY` |
+| Keys | `DEL`, `EXISTS`, `TYPE`, `EXPIRE`, `PEXPIRE`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST` |
+| Lists | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN` |
+| Messages | `SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH` |
+| Server | `PING`, `ECHO`, `QUIT`, `DBSIZE`, `BGREWRITEAOF` |
+
+## How it works
+
+```mermaid
+flowchart LR
+    C[Clients] -->|TCP| S[server<br/>one task per client]
+    S --> P[resp + command<br/>bytes to commands]
+    P --> D[store<br/>16 locked shards]
+    P --> H[pubsub]
+    D -->|queue| W[log writer<br/>one thread]
+    W --> F[(append-only log)]
+    F -->|replayed at start| D
+```
+
+- **Sharded locks.** Keys are split across 16 maps, each with its own lock, so clients
+  using different keys rarely wait for each other.
+- **Log order.** A change joins the log queue while its shard is still locked, so the log
+  has each key's changes in the order they happened.
+- **Expiry.** An expired key is removed when it is next used, and by a sweep every 100 ms.
+  Each shard keeps its deadlines sorted, so the sweep looks only at keys that are due.
+- **Crash recovery.** An unfinished last entry is cut off. Damage anywhere else stops the
+  server from starting, because skipping it would silently lose data.
+- **Log rewriting.** Once the log passes 64 MiB and has doubled since the last rewrite,
+  it is replaced by a shorter one. Clients pause only while the data is copied in memory.
+- **Slow subscribers** are disconnected after 1,024 waiting messages, so they cannot use
+  up the server's memory.
+
+## Performance
+
+See [BENCHMARKS.md](BENCHMARKS.md). With 8 threads, 16 locks handled 9.5 times as many
+operations as one lock (5.15M against 0.54M per second, measured without the network).
+
+## Limits
+
+- **Replies do not wait for the disk.** If the process is killed, changes still in the queue
+  are lost, normally a few milliseconds' worth. A power cut can lose about a second. These are
+  estimates from the design, not measurements.
+- If a write to the log fails, the server refuses further changes until it is restarted.
+- If the disk cannot keep up, the queue fills and clients wait.
+- Commands on several keys, such as `DEL a b`, are not atomic.
+- Two servers must not share a log file. Nothing prevents this if their ports differ.
+- There is no password, so it only accepts clients on the same machine.
+- There is no replication, clustering, transactions or scripting.
+
+## Tests
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+The tests cut the log at every byte, kill the real server while it is writing, and rewrite the
+log while four threads change data. One known gap: the rewrite test catches a change slipping
+past the snapshot when that gap is widened to 1 ms, but not reliably at its natural length of
+microseconds.
