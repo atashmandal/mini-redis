@@ -5,7 +5,7 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{Client, serve, start};
-use mini_redis::store::{Eviction, MemoryLimit, Store};
+use shardis::store::{Eviction, MemoryLimit, Store};
 
 const NIL: &str = "$-1\r\n";
 const OK: &str = "+OK\r\n";

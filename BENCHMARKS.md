@@ -30,7 +30,7 @@ speed. Runs vary too much to give an exact figure.
 `redis-benchmark -t set,get,incr -r 100000 -d 64 -c 50`, both logging with a disk sync every
 second. Median requests per second of 3 runs, measured before the memory limit was added.
 
-| Command | Pipeline | mini-redis | Redis 5.0.14 |
+| Command | Pipeline | shardis | Redis 5.0.14 |
 |---|---|---|---|
 | `GET` | 1 | 47,319 | 47,847 |
 | `SET` | 1 | 41,209 | 26,786 |
@@ -39,8 +39,8 @@ second. Median requests per second of 3 runs, measured before the memory limit w
 | `SET` | 16 | 335,289 | 191,755 |
 | `INCR` | 16 | 291,971 | 232,558 |
 
-**This does not show that mini-redis is faster than Redis.** The Redis here is an old, unofficial
-Windows build. It also does far more, and writes its log before replying, which mini-redis does not.
+**This does not show that shardis is faster than Redis.** The Redis here is an old, unofficial
+Windows build. It also does far more, and writes its log before replying, which shardis does not.
 Without pipelining, both are probably limited by the network and the load generator.
 
 ## Memory limit

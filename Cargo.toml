@@ -1,10 +1,14 @@
 [package]
-name = "mini-redis"
+name = "shardis"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.86"
-description = "A small in-memory key-value server that speaks the Redis protocol"
-publish = false
+description = "An in-memory key-value server that speaks the Redis protocol, with sharded locks and crash recovery"
+license = "MIT"
+repository = "https://github.com/atashmandal/shardis"
+readme = "README.md"
+keywords = ["redis", "server", "cache", "database", "tokio"]
+categories = ["database-implementations", "caching"]
 
 [dependencies]
 bytes = "1"

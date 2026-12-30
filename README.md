@@ -1,20 +1,23 @@
-# mini-redis
+# shardis
 
 An in-memory key-value server in Rust that speaks the Redis protocol, so `redis-cli`
 and `redis-benchmark` work with it. Data survives a crash through an append-only log.
 
 ```bash
-cargo run --release              # listens on 127.0.0.1:6380
+cargo install --git https://github.com/atashmandal/shardis
+shardis                          # listens on 127.0.0.1:6380
 redis-cli -p 6380 SET greeting hello EX 60
 redis-cli -p 6380 GET greeting
 ```
 
 Options: `--port`, `--shards`, `--log <file>`, `--no-log`, `--max-memory`, `--eviction`. See `--help`.
 
+To run it from the source code instead, use `cargo run --release --` in place of `shardis`.
+
 To use it as a cache that never outgrows a set size:
 
 ```bash
-cargo run --release -- --max-memory 100mb --eviction allkeys-lru
+shardis --max-memory 100mb --eviction allkeys-lru
 ```
 
 ## Commands
@@ -93,3 +96,7 @@ The tests cut the log at every byte, kill the real server while it is writing, a
 log while four threads change data. One known gap: the rewrite test catches a change slipping
 past the snapshot when that gap is widened to 1 ms, but not reliably at its natural length of
 microseconds.
+
+## License
+
+[MIT](LICENSE). This is an independent project. It is not connected to Redis Ltd.

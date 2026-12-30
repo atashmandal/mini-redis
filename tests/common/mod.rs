@@ -3,7 +3,7 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use mini_redis::store::Store;
+use shardis::store::Store;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -21,7 +21,7 @@ pub async fn start() -> SocketAddr {
 pub async fn serve(store: Arc<Store>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("free port");
     let address = listener.local_addr().expect("bound address");
-    tokio::spawn(mini_redis::server::run(listener, store));
+    tokio::spawn(shardis::server::run(listener, store));
     address
 }
 

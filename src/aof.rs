@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn failed_write_is_reported_and_stops_the_log() {
-        let path = std::env::temp_dir().join(format!("mini-redis-readonly-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("shardis-readonly-{}", std::process::id()));
         fs::write(&path, b"").unwrap();
         // Writing through a read-only handle fails, like a full disk would.
         let log = Log::start(File::open(&path).unwrap(), &path).unwrap();
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn only_one_rewrite_runs_at_a_time() {
-        let path = std::env::temp_dir().join(format!("mini-redis-single-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("shardis-single-{}", std::process::id()));
         let log = Log::open(&path).unwrap();
         let first = log.start_rewrite();
         assert!(first.is_some());

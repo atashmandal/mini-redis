@@ -19,7 +19,7 @@ use std::{
 
 use bytes::Bytes;
 use common::Client;
-use mini_redis::store::{End, Eviction, Expiry, ListMove, MemoryLimit, Store, TimeToLive};
+use shardis::store::{End, Eviction, Expiry, ListMove, MemoryLimit, Store, TimeToLive};
 
 /// A log in its own folder, deleted when the test ends.
 struct TempLog(PathBuf);
@@ -28,7 +28,7 @@ impl TempLog {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let folder = std::env::temp_dir().join(format!("mini-redis-{}-{id}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("shardis-{}-{id}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         Self(folder.join("test.aof"))
     }
@@ -285,7 +285,7 @@ struct Server {
 
 impl Server {
     fn start(log: &Path) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_mini-redis"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_shardis"))
             .args(["--port", "0", "--log"])
             .arg(log)
             .stdout(Stdio::piped())

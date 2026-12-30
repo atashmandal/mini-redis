@@ -2,14 +2,14 @@
 
 use std::{env, error::Error, path::PathBuf, sync::Arc};
 
-use mini_redis::{
+use shardis::{
     server,
     store::{Eviction, MemoryLimit, Store},
 };
 use tokio::{net::TcpListener, signal};
 
 const USAGE: &str = "\
-Usage: mini-redis [options]
+Usage: shardis [options]
 
   --port <number>      port to listen on (default 6380)
   --shards <number>    how many locks to split the keys between (default 16)
@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let store = Arc::new(store);
     println!(
-        "mini-redis listening on {} with {} keys",
+        "shardis listening on {} with {} keys",
         listener.local_addr()?,
         store.len()
     );

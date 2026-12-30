@@ -14,7 +14,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use mini_redis::store::Store;
+use shardis::store::Store;
 
 const KEYS: u64 = 100_000;
 const RUN_FOR: Duration = Duration::from_millis(700);
@@ -64,7 +64,7 @@ fn measure(store: &Store, keys: &[Bytes], threads: u64) -> f64 {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let keys: Vec<_> = (0..KEYS).map(|i| Bytes::from(format!("key:{i}"))).collect();
-    let folder = std::env::temp_dir().join(format!("mini-redis-bench-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("shardis-bench-{}", std::process::id()));
     std::fs::create_dir_all(&folder)?;
 
     println!("90% GET, 10% SET, 64-byte values, median (lowest to highest) of {ROUNDS} rounds");

@@ -9,7 +9,7 @@ use std::{
 };
 
 use common::{Client, serve, start};
-use mini_redis::store::Store;
+use shardis::store::Store;
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
