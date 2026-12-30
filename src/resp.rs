@@ -169,7 +169,13 @@ pub enum Reply {
     Simple(&'static str),
     /// Binary-safe data.
     Bulk(Bytes),
-    /// An error message.
+    /// A missing value.
+    Null,
+    /// A whole number.
+    Integer(i64),
+    /// A list of replies.
+    Array(Vec<Reply>),
+    /// An error message, starting with a code such as `ERR`.
     Error(String),
 }
 
@@ -183,10 +189,31 @@ impl Reply {
                 out.extend_from_slice(data);
                 out.extend_from_slice(b"\r\n");
             }
+            Self::Null => out.extend_from_slice(b"$-1\r\n"),
+            Self::Integer(n) => put_line(out, b':', &n.to_string()),
+            Self::Array(items) => {
+                put_line(out, b'*', &items.len().to_string());
+                for item in items {
+                    item.encode(out);
+                }
+            }
             // A line break inside the text would let a client forge extra replies.
             Self::Error(text) => put_line(out, b'-', &text.replace(['\r', '\n'], " ")),
         }
     }
+}
+
+/// Encodes a request, in the form that [`parse_request`] reads.
+#[must_use]
+pub fn encode_request(args: &[&[u8]]) -> BytesMut {
+    let mut out = BytesMut::new();
+    put_line(&mut out, b'*', &args.len().to_string());
+    for arg in args {
+        put_line(&mut out, b'$', &arg.len().to_string());
+        out.extend_from_slice(arg);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
 }
 
 fn put_line(out: &mut BytesMut, kind: u8, text: &str) {

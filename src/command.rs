@@ -1,21 +1,102 @@
-//! Turns parsed arguments into a command, and a command into a reply.
+//! Turns parsed arguments into a command, and runs the commands that use the store.
 
 use std::{error::Error, fmt};
 
 use bytes::Bytes;
 
-use crate::resp::Reply;
+use crate::{
+    resp::Reply,
+    store::{Condition, End, Expiry, Store, StoreError, TimeToLive, parse_integer},
+};
 
 /// How many bytes of an unknown name to repeat back in the error.
 const MAX_SHOWN_NAME: usize = 128;
 
+/// Every command name, used to tell a wrong argument count from an unknown command.
+const NAMES: [&str; 28] = [
+    "bgrewriteaof",
+    "dbsize",
+    "decr",
+    "decrby",
+    "del",
+    "echo",
+    "exists",
+    "expire",
+    "get",
+    "incr",
+    "incrby",
+    "llen",
+    "lpop",
+    "lpush",
+    "lrange",
+    "persist",
+    "pexpire",
+    "pexpireat",
+    "ping",
+    "pttl",
+    "publish",
+    "quit",
+    "rpop",
+    "rpush",
+    "set",
+    "subscribe",
+    "ttl",
+    "type",
+];
+
 /// A valid command, ready to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Replies `PONG`, or with the message if there is one.
+    /// Checks the connection, with an optional message to send back.
     Ping(Option<Bytes>),
-    /// Replies with the message.
+    /// Closes the connection.
+    Quit,
+    /// Starts receiving messages from these channels.
+    Subscribe(Vec<Bytes>),
+    /// Stops receiving messages from these channels, or from all if empty.
+    Unsubscribe(Vec<Bytes>),
+    /// Sends a message to a channel.
+    Publish {
+        /// The channel to send to.
+        channel: Bytes,
+        /// The message.
+        payload: Bytes,
+    },
+    /// Shortens the append-only log in the background.
+    RewriteLog,
+    /// Sends the message back.
     Echo(Bytes),
+    /// Reads or changes the store.
+    Data(DataCommand),
+}
+
+/// A command that only needs the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    missing_docs,
+    reason = "each variant is the Redis command of the same name"
+)]
+pub enum DataCommand {
+    Get(Bytes),
+    Set {
+        key: Bytes,
+        value: Bytes,
+        expiry: Option<Expiry>,
+        condition: Option<Condition>,
+    },
+    Del(Vec<Bytes>),
+    Exists(Vec<Bytes>),
+    IncrBy(Bytes, i64),
+    Expire(Bytes, Expiry),
+    Persist(Bytes),
+    Ttl(Bytes),
+    PTtl(Bytes),
+    Push(End, Bytes, Vec<Bytes>),
+    Pop(End, Bytes),
+    LRange(Bytes, i64, i64),
+    LLen(Bytes),
+    Type(Bytes),
+    DbSize,
 }
 
 /// A request that is well formed but is not a valid command.
@@ -25,6 +106,12 @@ pub enum CommandError {
     Unknown(String),
     /// The command was given too many or too few arguments.
     WrongArgCount(&'static str),
+    /// The options do not make sense together.
+    Syntax,
+    /// An argument should be a whole number.
+    NotInteger,
+    /// The expiry is zero, negative or too far away.
+    InvalidExpiry(&'static str),
 }
 
 impl fmt::Display for CommandError {
@@ -34,6 +121,9 @@ impl fmt::Display for CommandError {
             Self::WrongArgCount(name) => {
                 write!(f, "wrong number of arguments for '{name}' command")
             }
+            Self::Syntax => f.write_str("syntax error"),
+            Self::NotInteger => f.write_str("value is not an integer or out of range"),
+            Self::InvalidExpiry(name) => write!(f, "invalid expire time in '{name}' command"),
         }
     }
 }
@@ -45,93 +135,278 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// Returns a [`CommandError`] if the name is unknown or the argument count is wrong.
+    /// Returns a [`CommandError`] if the name or arguments are not valid.
     pub fn from_args(args: &[Bytes]) -> Result<Self, CommandError> {
-        let (name, args) = args
-            .split_first()
-            .map_or((&[][..], args), |(n, a)| (&n[..], a));
-        match name.to_ascii_uppercase().as_slice() {
-            b"PING" => match args {
-                [] => Ok(Self::Ping(None)),
-                [message] => Ok(Self::Ping(Some(message.clone()))),
-                _ => Err(CommandError::WrongArgCount("ping")),
-            },
-            b"ECHO" => match args {
-                [message] => Ok(Self::Echo(message.clone())),
-                _ => Err(CommandError::WrongArgCount("echo")),
-            },
-            _ => {
-                let shown = &name[..name.len().min(MAX_SHOWN_NAME)];
-                let shown = String::from_utf8_lossy(shown).into_owned();
-                Err(CommandError::Unknown(shown))
+        let Some((name, args)) = args.split_first() else {
+            return Err(CommandError::Unknown(String::new()));
+        };
+        let data = match (name.to_ascii_lowercase().as_slice(), args) {
+            (b"ping", []) => return Ok(Self::Ping(None)),
+            (b"ping", [message]) => return Ok(Self::Ping(Some(message.clone()))),
+            (b"echo", [message]) => return Ok(Self::Echo(message.clone())),
+            (b"quit", _) => return Ok(Self::Quit),
+            (b"subscribe", [_, ..]) => return Ok(Self::Subscribe(args.to_vec())),
+            (b"unsubscribe", _) => return Ok(Self::Unsubscribe(args.to_vec())),
+            (b"publish", [channel, payload]) => {
+                return Ok(Self::Publish {
+                    channel: channel.clone(),
+                    payload: payload.clone(),
+                });
             }
+            (b"bgrewriteaof", []) => return Ok(Self::RewriteLog),
+
+            (b"get", [key]) => DataCommand::Get(key.clone()),
+            (b"set", [key, value, options @ ..]) => parse_set(key, value, options)?,
+            (b"del", [_, ..]) => DataCommand::Del(args.to_vec()),
+            (b"exists", [_, ..]) => DataCommand::Exists(args.to_vec()),
+            (b"incr", [key]) => DataCommand::IncrBy(key.clone(), 1),
+            (b"decr", [key]) => DataCommand::IncrBy(key.clone(), -1),
+            (b"incrby", [key, by]) => DataCommand::IncrBy(key.clone(), integer(by)?),
+            (b"decrby", [key, by]) => {
+                let by = integer(by)?.checked_neg().ok_or(CommandError::NotInteger)?;
+                DataCommand::IncrBy(key.clone(), by)
+            }
+            (b"expire", [key, seconds]) => {
+                let ms = seconds_to_ms(integer(seconds)?, "expire")?;
+                DataCommand::Expire(key.clone(), Expiry::In(ms))
+            }
+            (b"pexpire", [key, ms]) => DataCommand::Expire(key.clone(), Expiry::In(integer(ms)?)),
+            (b"pexpireat", [key, at]) => DataCommand::Expire(key.clone(), Expiry::At(integer(at)?)),
+            (b"persist", [key]) => DataCommand::Persist(key.clone()),
+            (b"ttl", [key]) => DataCommand::Ttl(key.clone()),
+            (b"pttl", [key]) => DataCommand::PTtl(key.clone()),
+            (b"lpush", [key, items @ ..]) if !items.is_empty() => {
+                DataCommand::Push(End::Left, key.clone(), items.to_vec())
+            }
+            (b"rpush", [key, items @ ..]) if !items.is_empty() => {
+                DataCommand::Push(End::Right, key.clone(), items.to_vec())
+            }
+            (b"lpop", [key]) => DataCommand::Pop(End::Left, key.clone()),
+            (b"rpop", [key]) => DataCommand::Pop(End::Right, key.clone()),
+            (b"lrange", [key, start, stop]) => {
+                DataCommand::LRange(key.clone(), integer(start)?, integer(stop)?)
+            }
+            (b"llen", [key]) => DataCommand::LLen(key.clone()),
+            (b"type", [key]) => DataCommand::Type(key.clone()),
+            (b"dbsize", []) => DataCommand::DbSize,
+
+            (name_lower, _) => {
+                let known = NAMES.iter().find(|n| n.as_bytes() == name_lower);
+                return Err(known.map_or_else(
+                    || CommandError::Unknown(shown_name(name)),
+                    |name| CommandError::WrongArgCount(name),
+                ));
+            }
+        };
+        Ok(Self::Data(data))
+    }
+}
+
+/// Decodes a name for use in an error message, shortening a very long one.
+pub(crate) fn shown_name(name: &[u8]) -> String {
+    String::from_utf8_lossy(&name[..name.len().min(MAX_SHOWN_NAME)]).into_owned()
+}
+
+fn integer(arg: &Bytes) -> Result<i64, CommandError> {
+    parse_integer(arg).ok_or(CommandError::NotInteger)
+}
+
+fn seconds_to_ms(seconds: i64, command: &'static str) -> Result<i64, CommandError> {
+    seconds
+        .checked_mul(1000)
+        .ok_or(CommandError::InvalidExpiry(command))
+}
+
+fn parse_set(key: &Bytes, value: &Bytes, options: &[Bytes]) -> Result<DataCommand, CommandError> {
+    let mut expiry = None;
+    let mut condition = None;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let option = option.to_ascii_lowercase();
+        let repeated = match option.as_slice() {
+            b"nx" => condition.replace(Condition::Missing).is_some(),
+            b"xx" => condition.replace(Condition::Exists).is_some(),
+            b"ex" | b"px" | b"pxat" => {
+                let number = integer(options.next().ok_or(CommandError::Syntax)?)?;
+                if number <= 0 {
+                    return Err(CommandError::InvalidExpiry("set"));
+                }
+                let new = match option.as_slice() {
+                    b"ex" => Expiry::In(seconds_to_ms(number, "set")?),
+                    b"px" => Expiry::In(number),
+                    _ => Expiry::At(number),
+                };
+                expiry.replace(new).is_some()
+            }
+            _ => return Err(CommandError::Syntax),
+        };
+        if repeated {
+            return Err(CommandError::Syntax);
+        }
+    }
+    Ok(DataCommand::Set {
+        key: key.clone(),
+        value: value.clone(),
+        expiry,
+        condition,
+    })
+}
+
+impl DataCommand {
+    /// Returns whether the command can change data.
+    #[must_use]
+    pub fn is_write(&self) -> bool {
+        match self {
+            Self::Set { .. }
+            | Self::Del(_)
+            | Self::IncrBy(..)
+            | Self::Expire(..)
+            | Self::Persist(_)
+            | Self::Push(..)
+            | Self::Pop(..) => true,
+            Self::Get(_)
+            | Self::Exists(_)
+            | Self::Ttl(_)
+            | Self::PTtl(_)
+            | Self::LRange(..)
+            | Self::LLen(_)
+            | Self::Type(_)
+            | Self::DbSize => false,
         }
     }
 
     /// Runs the command.
+    ///
+    /// Commands on several keys handle them one at a time, so another client may
+    /// see some of them changed before the rest.
     #[must_use]
-    pub fn execute(self) -> Reply {
-        match self {
-            Self::Ping(None) => Reply::Simple("PONG"),
-            Self::Ping(Some(message)) | Self::Echo(message) => Reply::Bulk(message),
-        }
+    pub fn execute(self, store: &Store) -> Reply {
+        self.try_execute(store).unwrap_or_else(|error| {
+            let code = match error {
+                StoreError::WrongType => "WRONGTYPE",
+                StoreError::NotInteger | StoreError::Overflow => "ERR",
+            };
+            Reply::Error(format!("{code} {error}"))
+        })
     }
+
+    fn try_execute(self, store: &Store) -> Result<Reply, StoreError> {
+        Ok(match self {
+            Self::Get(key) => bulk_or_null(store.get(&key)?),
+            Self::Set {
+                key,
+                value,
+                expiry,
+                condition,
+            } => {
+                if store.set(&key, &value, expiry, condition) {
+                    Reply::Simple("OK")
+                } else {
+                    Reply::Null
+                }
+            }
+            Self::Del(keys) => count(keys.iter().filter(|key| store.delete(key)).count()),
+            Self::Exists(keys) => count(keys.iter().filter(|key| store.exists(key)).count()),
+            Self::IncrBy(key, by) => Reply::Integer(store.increment(&key, by)?),
+            Self::Expire(key, expiry) => Reply::Integer(store.expire(&key, expiry).into()),
+            Self::Persist(key) => Reply::Integer(store.persist(&key).into()),
+            // Redis rounds to the nearest second.
+            Self::Ttl(key) => time_left(store.time_to_live(&key), |ms| (ms + 500) / 1000),
+            Self::PTtl(key) => time_left(store.time_to_live(&key), |ms| ms),
+            Self::Push(end, key, items) => count(store.push(&key, end, &items)?),
+            Self::Pop(end, key) => bulk_or_null(store.pop(&key, end)?),
+            Self::LRange(key, start, stop) => {
+                let items = store.range(&key, start, stop)?;
+                Reply::Array(items.into_iter().map(Reply::Bulk).collect())
+            }
+            Self::LLen(key) => count(store.list_len(&key)?),
+            Self::Type(key) => Reply::Simple(store.type_name(&key)),
+            Self::DbSize => count(store.len()),
+        })
+    }
+}
+
+fn bulk_or_null(value: Option<Bytes>) -> Reply {
+    value.map_or(Reply::Null, Reply::Bulk)
+}
+
+/// Converts a count to a reply.
+pub(crate) fn count(n: usize) -> Reply {
+    Reply::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+fn time_left(ttl: TimeToLive, unit: impl Fn(i64) -> i64) -> Reply {
+    Reply::Integer(match ttl {
+        TimeToLive::Missing => -2,
+        TimeToLive::Forever => -1,
+        // Half the range, so that rounding cannot overflow.
+        TimeToLive::Remaining(ms) => unit(i64::try_from(ms).unwrap_or(i64::MAX).min(i64::MAX / 2)),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn run(args: &[&'static str]) -> Result<Reply, String> {
-        let args: Vec<Bytes> = args
-            .iter()
-            .map(|s| Bytes::from_static(s.as_bytes()))
+    fn parse(line: &str) -> Result<Command, CommandError> {
+        let args: Vec<Bytes> = line
+            .split_whitespace()
+            .map(|word| Bytes::copy_from_slice(word.as_bytes()))
             .collect();
         Command::from_args(&args)
-            .map(Command::execute)
-            .map_err(|e| e.to_string())
-    }
-
-    #[test]
-    fn ping_replies_pong_or_its_message() {
-        assert_eq!(run(&["PING"]), Ok(Reply::Simple("PONG")));
-        assert_eq!(
-            run(&["PING", "hi"]),
-            Ok(Reply::Bulk(Bytes::from_static(b"hi")))
-        );
-    }
-
-    #[test]
-    fn echo_replies_with_its_message() {
-        assert_eq!(
-            run(&["ECHO", "hi"]),
-            Ok(Reply::Bulk(Bytes::from_static(b"hi")))
-        );
     }
 
     #[test]
     fn names_ignore_case() {
-        assert_eq!(run(&["pInG"]), Ok(Reply::Simple("PONG")));
+        assert_eq!(parse("pInG"), Ok(Command::Ping(None)));
     }
 
     #[test]
-    fn wrong_argument_counts_are_errors() {
-        let echo = Err("wrong number of arguments for 'echo' command".to_owned());
-        assert_eq!(run(&["ECHO"]), echo);
-        assert_eq!(run(&["ECHO", "a", "b"]), echo);
-        assert_eq!(
-            run(&["PING", "a", "b"]),
-            Err("wrong number of arguments for 'ping' command".to_owned())
-        );
+    fn wrong_argument_counts_name_the_command() {
+        for (line, name) in [
+            ("ECHO", "echo"),
+            ("ECHO a b", "echo"),
+            ("PING a b", "ping"),
+            ("SET k", "set"),
+            ("LPUSH k", "lpush"),
+            ("SUBSCRIBE", "subscribe"),
+        ] {
+            assert_eq!(
+                parse(line),
+                Err(CommandError::WrongArgCount(name)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_listed_name_is_a_real_command() {
+        for name in NAMES {
+            let parses = ["", " 1", " 1 2", " 1 2 3"]
+                .iter()
+                .any(|args| parse(&format!("{name}{args}")).is_ok());
+            assert!(parses, "{name}");
+        }
     }
 
     #[test]
     fn unknown_command_is_named_and_shortened() {
-        assert_eq!(run(&["NOPE"]), Err("unknown command 'NOPE'".to_owned()));
-        let long = Bytes::from(vec![b'x'; 10_000]);
+        assert_eq!(parse("NOPE"), Err(CommandError::Unknown("NOPE".to_owned())));
         assert_eq!(
-            Command::from_args(&[long]),
+            parse(&"x".repeat(10_000)),
             Err(CommandError::Unknown("x".repeat(128)))
         );
+    }
+
+    #[test]
+    fn repeated_or_conflicting_set_options_are_errors() {
+        for line in [
+            "SET k v NX XX",
+            "SET k v EX 1 PX 1",
+            "SET k v EX",
+            "SET k v ZZ",
+        ] {
+            assert_eq!(parse(line), Err(CommandError::Syntax), "{line}");
+        }
     }
 }
