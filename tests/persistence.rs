@@ -19,7 +19,7 @@ use std::{
 
 use bytes::Bytes;
 use common::Client;
-use mini_redis::store::{End, Eviction, Expiry, MemoryLimit, Store, TimeToLive};
+use mini_redis::store::{End, Eviction, Expiry, ListMove, MemoryLimit, Store, TimeToLive};
 
 /// A log in its own folder, deleted when the test ends.
 struct TempLog(PathBuf);
@@ -220,6 +220,61 @@ fn evicted_keys_stay_gone_after_a_restart() {
     let restored = log.open();
     assert_eq!(restored.len(), store.len());
     assert_eq!(restored.memory_used(), store.memory_used());
+}
+
+#[test]
+fn moves_and_removals_survive_a_rewrite_under_load() {
+    const JOBS: usize = 20;
+    let log = TempLog::new();
+    let store = Store::open(&log.0, 256).unwrap();
+    let list = |i: usize| b(&format!("list{i}"));
+    for i in 0..JOBS {
+        store
+            .push(&list(i), End::Right, &[b(&format!("job{i}")), b("extra")])
+            .unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for worker in 0..4 {
+            let (store, stop) = (&store, &stop);
+            scope.spawn(move || {
+                let mut i = worker;
+                while !stop.load(Ordering::Relaxed) {
+                    i += 7;
+                    let action = ListMove {
+                        source: list(i % JOBS),
+                        destination: list((i / JOBS) % JOBS),
+                        from: End::Left,
+                        to: End::Right,
+                    };
+                    store.list_move(&action).unwrap();
+                    if store
+                        .list_remove(&action.destination, -1, &b("extra"))
+                        .unwrap()
+                        > 0
+                    {
+                        store
+                            .push(&action.source, End::Left, &[b("extra")])
+                            .unwrap();
+                    }
+                }
+            });
+        }
+        for _ in 0..40 {
+            store.rewrite_log().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    store.flush_log();
+
+    let restored = log.open();
+    let mut items = 0;
+    for i in 0..JOBS {
+        let want = store.range(&list(i), 0, -1).unwrap();
+        items += want.len();
+        assert_eq!(restored.range(&list(i), 0, -1), Ok(want), "list{i}");
+    }
+    assert_eq!(items, JOBS * 2);
 }
 
 /// The real program, killed without warning when dropped.

@@ -171,6 +171,8 @@ pub enum Reply {
     Bulk(Bytes),
     /// A missing value.
     Null,
+    /// A missing list, used when a wait times out.
+    NullArray,
     /// A whole number.
     Integer(i64),
     /// A list of replies.
@@ -190,6 +192,7 @@ impl Reply {
                 out.extend_from_slice(b"\r\n");
             }
             Self::Null => out.extend_from_slice(b"$-1\r\n"),
+            Self::NullArray => out.extend_from_slice(b"*-1\r\n"),
             Self::Integer(n) => put_line(out, b':', &n.to_string()),
             Self::Array(items) => {
                 put_line(out, b'*', &items.len().to_string());

@@ -13,11 +13,14 @@ use crate::{
     command::{self, Command},
     pubsub::{Hub, Message, Subscriber},
     resp::{self, Reply},
-    store::{LogState, Store},
+    store::{ListMove, LogState, Store},
 };
 
 /// How often to remove expired keys and check the size of the log.
 const MAINTENANCE_EVERY: Duration = Duration::from_millis(100);
+
+/// How much a client may send while it waits for an item.
+const MAX_WAITING_INPUT: usize = 64 * 1024;
 
 /// Serves clients until the returned future is dropped.
 pub async fn run(listener: TcpListener, store: Arc<Store>) {
@@ -84,7 +87,7 @@ async fn serve_client(mut stream: TcpStream, mut session: Session) -> io::Result
 
     loop {
         // Both branches can be cancelled without losing data.
-        let flow = tokio::select! {
+        let mut flow = tokio::select! {
             read = stream.read_buf(&mut input) => {
                 if read? == 0 {
                     break;
@@ -97,9 +100,21 @@ async fn serve_client(mut stream: TcpStream, mut session: Session) -> io::Result
                     message_reply(message).encode(&mut output);
                     ControlFlow::Continue(())
                 }
-                None => ControlFlow::Break(()),
+                None => ControlFlow::Break(Stop::Close),
             },
         };
+        // Later requests must be answered after this one, so they wait as well.
+        while let ControlFlow::Break(Stop::Wait(request)) = flow {
+            stream.write_all(&output).await?;
+            output.clear();
+            flow = match wait_for_item(&mut stream, &mut input, &session.store, &request).await? {
+                Some(reply) => {
+                    reply.encode(&mut output);
+                    session.answer_all(&mut input, &mut output)
+                }
+                None => ControlFlow::Break(Stop::Close),
+            };
+        }
         stream.write_all(&output).await?;
         output.clear();
         if flow.is_break() {
@@ -111,12 +126,67 @@ async fn serve_client(mut stream: TcpStream, mut session: Session) -> io::Result
     stream.shutdown().await
 }
 
+/// Runs a move once there is an item. Returns `None` if the client disconnects first.
+async fn wait_for_item(
+    stream: &mut TcpStream,
+    input: &mut BytesMut,
+    store: &Store,
+    request: &BlockingMove,
+) -> io::Result<Option<Reply>> {
+    let timeout = async {
+        match request.timeout {
+            Some(timeout) => time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(timeout);
+    let waiting = store.wait_for_items(&request.action.source);
+    loop {
+        if !store.is_writable() {
+            return Ok(Some(log_failed()));
+        }
+        match store.list_move(&request.action) {
+            Ok(None) => {}
+            Ok(Some(item)) => return Ok(Some(Reply::Bulk(item))),
+            Err(error) => return Ok(Some(command::store_error(&error))),
+        }
+        tokio::select! {
+            () = waiting.items_added() => {}
+            () = &mut timeout => return Ok(Some(Reply::NullArray)),
+            // Reading is how a disconnect is noticed.
+            read = stream.read_buf(input), if input.len() < MAX_WAITING_INPUT => {
+                if read? == 0 {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+fn log_failed() -> Reply {
+    Reply::Error("MISCONF cannot write to the append-only log".to_owned())
+}
+
 /// Waits for a message, or forever if the client has no subscriptions.
 async fn next_message(subscriber: &mut Option<Subscriber>) -> Option<Message> {
     match subscriber {
         Some(subscriber) => subscriber.next().await,
         None => std::future::pending().await,
     }
+}
+
+/// A move that waits for an item.
+struct BlockingMove {
+    action: ListMove,
+    timeout: Option<Duration>,
+}
+
+/// Why no more requests can be answered for now.
+enum Stop {
+    /// The connection should be closed.
+    Close,
+    /// This request has to wait.
+    Wait(BlockingMove),
 }
 
 /// What the server knows about one client.
@@ -130,8 +200,8 @@ struct Session {
 impl Session {
     /// Answers every complete request in `input`, adding the replies to `output`.
     ///
-    /// Returns `Break` if the connection should then be closed.
-    fn answer_all(&mut self, input: &mut BytesMut, output: &mut BytesMut) -> ControlFlow<()> {
+    /// Returns `Break` if it had to stop before the end.
+    fn answer_all(&mut self, input: &mut BytesMut, output: &mut BytesMut) -> ControlFlow<Stop> {
         loop {
             match resp::parse_request(input) {
                 Ok(None) => return ControlFlow::Continue(()),
@@ -139,13 +209,13 @@ impl Session {
                 Ok(Some(args)) => self.answer(&args, output)?,
                 Err(error) => {
                     Reply::Error(format!("ERR Protocol error: {error}")).encode(output);
-                    return ControlFlow::Break(());
+                    return ControlFlow::Break(Stop::Close);
                 }
             }
         }
     }
 
-    fn answer(&mut self, args: &[Bytes], output: &mut BytesMut) -> ControlFlow<()> {
+    fn answer(&mut self, args: &[Bytes], output: &mut BytesMut) -> ControlFlow<Stop> {
         let command = match Command::from_args(args) {
             Ok(command) => command,
             Err(error) => {
@@ -156,7 +226,7 @@ impl Session {
         let reply = match command {
             Command::Quit => {
                 Reply::Simple("OK").encode(output);
-                return ControlFlow::Break(());
+                return ControlFlow::Break(Stop::Close);
             }
             Command::Subscribe(channels) => {
                 self.subscribe(&channels, output);
@@ -185,9 +255,12 @@ impl Session {
             Command::Publish { channel, payload } => {
                 command::count(self.hub.publish(&channel, &payload))
             }
+            Command::BlockingMove { action, timeout } => {
+                return ControlFlow::Break(Stop::Wait(BlockingMove { action, timeout }));
+            }
             Command::RewriteLog => self.rewrite_log(),
             Command::Data(command) if command.is_write() && !self.store.is_writable() => {
-                Reply::Error("MISCONF cannot write to the append-only log".to_owned())
+                log_failed()
             }
             Command::Data(command) if command.may_grow() && !self.store.make_room() => {
                 Reply::Error("OOM command not allowed when used memory > 'maxmemory'.".to_owned())

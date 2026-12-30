@@ -23,7 +23,7 @@ cargo run --release -- --max-memory 100mb --eviction allkeys-lru
 |---|---|
 | Strings | `GET`, `SET` (`EX`, `PX`, `PXAT`, `NX`, `XX`), `INCR`, `DECR`, `INCRBY`, `DECRBY` |
 | Keys | `DEL`, `EXISTS`, `TYPE`, `EXPIRE`, `PEXPIRE`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST` |
-| Lists | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN` |
+| Lists | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LREM`, `LMOVE`, `BLMOVE` |
 | Messages | `SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH` |
 | Server | `PING`, `ECHO`, `QUIT`, `DBSIZE`, `BGREWRITEAOF` |
 
@@ -50,6 +50,10 @@ flowchart LR
   server from starting, because skipping it would silently lose data.
 - **Log rewriting.** Once the log passes 64 MiB and has doubled since the last rewrite,
   it is replaced by a shorter one. Clients pause only while the data is copied in memory.
+- **Job queues.** `BLMOVE` waits for an item, then moves it to another list in one step. A worker
+  can keep each job in an "in progress" list until it is done, so a crash does not lose it. The
+  lists may be behind different locks, so locks are always taken in the same order to
+  prevent a deadlock.
 - **Memory limit.** All data is held in memory, with no limit unless `--max-memory` is set. When
   it is full, the server either refuses commands that store more (`noeviction`, the default)
   or removes keys (`allkeys-lru`). To pick one, it compares five random keys in a random shard
@@ -72,7 +76,8 @@ operations as one lock (4.14M against 0.51M per second, measured without the net
   the process grew by 114 to 120 MB. Network buffers and the copy made during a log rewrite
   come on top.
 - If the disk cannot keep up, the queue fills and clients wait.
-- Commands on several keys, such as `DEL a b`, are not atomic.
+- Commands on several keys, such as `DEL a b`, are not atomic. `LMOVE` and `BLMOVE` are.
+- A client that has just arrived may take an item before one that has been waiting longer.
 - Two servers must not share a log file. Nothing prevents this if their ports differ.
 - There is no password, so it only accepts clients on the same machine.
 - There is no replication, clustering, transactions or scripting.

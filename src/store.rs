@@ -25,6 +25,7 @@ use crate::{
     aof::{self, Log},
     command::Command,
     resp::Reply,
+    waiters::{Waiters, Waiting},
 };
 
 /// How many expired keys to remove before letting other clients use the shard.
@@ -69,6 +70,28 @@ pub enum End {
     Left,
     /// The tail, used by `RPUSH` and `RPOP`.
     Right,
+}
+
+impl End {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Left => b"LEFT",
+            Self::Right => b"RIGHT",
+        }
+    }
+}
+
+/// A move of one item between two lists, which may be the same list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListMove {
+    /// The list to take from.
+    pub source: Bytes,
+    /// The list to add to, created if needed.
+    pub destination: Bytes,
+    /// The end to take from.
+    pub from: End,
+    /// The end to add to.
+    pub to: End,
 }
 
 /// How long a key has left.
@@ -245,6 +268,44 @@ impl Shard {
         true
     }
 
+    /// Adds items one by one to an end of a list, creating it if needed.
+    ///
+    /// Returns the new length.
+    fn push(&mut self, key: &Bytes, end: End, items: &[Bytes]) -> Result<usize, StoreError> {
+        if self.list(key)?.is_none() {
+            let empty = Value::List(VecDeque::new());
+            self.insert(Bytes::copy_from_slice(key), empty, None);
+        }
+        let list = self.list_mut(key)?.expect("the list was just created");
+        for item in items {
+            let item = Bytes::copy_from_slice(item);
+            match end {
+                End::Left => list.push_front(item),
+                End::Right => list.push_back(item),
+            }
+        }
+        let len = list.len();
+        self.list_grew(key, items.len(), items.iter().map(Bytes::len).sum());
+        Ok(len)
+    }
+
+    /// Removes an item from an end of a list, and the list too if that empties it.
+    fn pop(&mut self, key: &Bytes, end: End) -> Result<Option<Bytes>, StoreError> {
+        let Some(list) = self.list_mut(key)? else {
+            return Ok(None);
+        };
+        let item = match end {
+            End::Left => list.pop_front(),
+            End::Right => list.pop_back(),
+        };
+        let empty = list.is_empty();
+        self.list_shrank(key, 1, item.as_ref().map_or(0, Bytes::len));
+        if empty {
+            self.remove(key);
+        }
+        Ok(item)
+    }
+
     /// Records that a list gained items holding `text` bytes in total.
     fn list_grew(&mut self, key: &Bytes, items: usize, text: usize) {
         if let Some(entry) = self.entries.get_mut(key) {
@@ -254,10 +315,10 @@ impl Shard {
         }
     }
 
-    /// Records that a list lost an item holding `text` bytes.
-    fn list_shrank(&mut self, key: &Bytes, text: usize) {
+    /// Records that a list lost items holding `text` bytes in total.
+    fn list_shrank(&mut self, key: &Bytes, items: usize, text: usize) {
         if let Some(entry) = self.entries.get_mut(key) {
-            let removed = ITEM_OVERHEAD + text;
+            let removed = items * ITEM_OVERHEAD + text;
             entry.size -= removed;
             self.memory.fetch_sub(removed, Ordering::Relaxed);
         }
@@ -293,6 +354,23 @@ impl Shard {
     }
 }
 
+/// The locked shards of two keys, which may be the same shard.
+struct Pair<'store> {
+    lower: MutexGuard<'store, Shard>,
+    /// `None` if both keys are in the same shard.
+    higher: Option<MutexGuard<'store, Shard>>,
+    lower_index: usize,
+}
+
+impl Pair<'_> {
+    fn shard(&mut self, index: usize) -> &mut Shard {
+        match &mut self.higher {
+            Some(higher) if index != self.lower_index => higher,
+            _ => &mut self.lower,
+        }
+    }
+}
+
 /// A thread-safe key-value store.
 pub struct Store {
     shards: Box<[Mutex<Shard>]>,
@@ -303,6 +381,7 @@ pub struct Store {
     limit: Option<MemoryLimit>,
     /// Keys evicted so far. Also makes each choice of random keys different.
     evictions: AtomicU64,
+    waiters: Waiters,
 }
 
 impl fmt::Debug for Store {
@@ -337,6 +416,7 @@ impl Store {
             memory,
             limit: None,
             evictions: AtomicU64::new(0),
+            waiters: Waiters::default(),
         }
     }
 
@@ -535,21 +615,7 @@ impl Store {
     /// Returns [`StoreError::WrongType`] if the key holds text.
     pub fn push(&self, key: &Bytes, end: End, items: &[Bytes]) -> Result<usize, StoreError> {
         let mut shard = self.shard(key);
-        if shard.list(key)?.is_none() {
-            let empty = Value::List(VecDeque::new());
-            shard.insert(Bytes::copy_from_slice(key), empty, None);
-        }
-        let list = shard.list_mut(key)?.expect("the list was just created");
-        for item in items {
-            let item = Bytes::copy_from_slice(item);
-            match end {
-                End::Left => list.push_front(item),
-                End::Right => list.push_back(item),
-            }
-        }
-        let len = list.len();
-        shard.list_grew(key, items.len(), items.iter().map(Bytes::len).sum());
-
+        let len = shard.push(key, end, items)?;
         let name: &[u8] = match end {
             End::Left => b"LPUSH",
             End::Right => b"RPUSH",
@@ -557,6 +623,8 @@ impl Store {
         let mut entry = vec![name, key];
         entry.extend(items.iter().map(|item| &item[..]));
         self.record(&entry);
+        drop(shard);
+        self.waiters.wake(key);
         Ok(len)
     }
 
@@ -567,20 +635,117 @@ impl Store {
     /// Returns [`StoreError::WrongType`] if the key holds text.
     pub fn pop(&self, key: &Bytes, end: End) -> Result<Option<Bytes>, StoreError> {
         let mut shard = self.shard(key);
-        let Some(list) = shard.list_mut(key)? else {
-            return Ok(None);
-        };
-        let (item, name) = match end {
-            End::Left => (list.pop_front(), b"LPOP"),
-            End::Right => (list.pop_back(), b"RPOP"),
-        };
-        let empty = list.is_empty();
-        shard.list_shrank(key, item.as_ref().map_or(0, Bytes::len));
-        if empty {
-            shard.remove(key);
+        let item = shard.pop(key, end)?;
+        if item.is_some() {
+            let name = match end {
+                End::Left => b"LPOP",
+                End::Right => b"RPOP",
+            };
+            self.record(&[name, key]);
         }
-        self.record(&[name, key]);
         Ok(item)
+    }
+
+    /// Moves an item from one list to another. Returns the item, or `None` if there is none.
+    ///
+    /// No other client can see the item in both lists or in neither, and a crash
+    /// cannot separate the two halves, because the log holds the move as one entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::WrongType`] if either key holds text. Nothing changes then.
+    pub fn list_move(&self, action: &ListMove) -> Result<Option<Bytes>, StoreError> {
+        let (source, destination) = (&action.source, &action.destination);
+        let from = self.shard_index(source);
+        let to = self.shard_index(destination);
+        // Always lock the lower shard first, as `rewrite_log` does. Otherwise two
+        // clients could each hold the shard that the other one needs.
+        let mut pair = Pair {
+            lower: lock(&self.shards[from.min(to)]),
+            higher: (from != to).then(|| lock(&self.shards[from.max(to)])),
+            lower_index: from.min(to),
+        };
+        self.use_key(pair.shard(from), source);
+        self.use_key(pair.shard(to), destination);
+
+        if pair.shard(from).list(source)?.is_none() {
+            return Ok(None);
+        }
+        let result = if source == destination {
+            rotate(pair.shard(from), action)
+        } else if let Err(error) = pair.shard(to).list(destination) {
+            Err(error)
+        } else {
+            let item = pair.shard(from).pop(source, action.from)?;
+            if let Some(item) = &item {
+                pair.shard(to)
+                    .push(destination, action.to, std::slice::from_ref(item))?;
+            }
+            Ok(item)
+        };
+        if let Ok(Some(_)) = result {
+            let ends = (action.from.name(), action.to.name());
+            self.record(&[b"LMOVE", source, destination, ends.0, ends.1]);
+        }
+        let items_left = pair.shard(from).entries.contains_key(source);
+        drop(pair);
+
+        // Even after an error: this client may have used up the wake-up for an item.
+        if items_left {
+            self.waiters.wake(source);
+        }
+        if result.is_ok() && source != destination {
+            self.waiters.wake(destination);
+        }
+        result
+    }
+
+    /// Registers a client that will wait for a list to have items.
+    ///
+    /// Register before checking the list, or an item added in between is missed.
+    #[must_use]
+    pub fn wait_for_items(&self, key: &Bytes) -> Waiting<'_> {
+        self.waiters.register(key)
+    }
+
+    /// Removes items equal to `item` from a list, and returns how many were removed.
+    ///
+    /// Removes at most `limit` of them, starting at the left, or at the right if
+    /// it is negative. Zero removes them all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::WrongType`] if the key holds text.
+    pub fn list_remove(&self, key: &Bytes, limit: i64, item: &Bytes) -> Result<usize, StoreError> {
+        let mut shard = self.shard(key);
+        let Some(list) = shard.list_mut(key)? else {
+            return Ok(0);
+        };
+        let max = match usize::try_from(limit.unsigned_abs()) {
+            Ok(0) | Err(_) => usize::MAX,
+            Ok(max) => max,
+        };
+        let mut removed = 0;
+        let mut keep = |other: &Bytes| {
+            let remove = removed < max && other == item;
+            removed += usize::from(remove);
+            !remove
+        };
+        if limit < 0 {
+            let kept: VecDeque<_> = list.drain(..).rev().filter(&mut keep).collect();
+            list.extend(kept.into_iter().rev());
+        } else {
+            list.retain(&mut keep);
+        }
+        let empty = list.is_empty();
+        if removed > 0 {
+            shard.list_shrank(key, removed, removed * item.len());
+            if empty {
+                shard.remove(key);
+            }
+            self.record(&[b"LREM", key, limit.to_string().as_bytes(), item]);
+        }
+        Ok(removed)
     }
 
     /// Returns the items from `start` to `stop`, both included. Negative counts from the end.
@@ -735,14 +900,21 @@ impl Store {
         })
     }
 
-    /// Locks the shard that owns `key`, and counts this as a use of the key.
-    ///
-    /// Removes the key first if it has expired.
+    /// Locks the shard that owns `key`, and prepares the key with [`Store::use_key`].
     fn shard(&self, key: &Bytes) -> MutexGuard<'_, Shard> {
+        let mut shard = lock(&self.shards[self.shard_index(key)]);
+        self.use_key(&mut shard, key);
+        shard
+    }
+
+    fn shard_index(&self, key: &Bytes) -> usize {
         let count = self.shards.len() as u64;
-        let index = usize::try_from(self.hasher.hash_one(key) % count)
-            .expect("the index is smaller than the shard count");
-        let mut shard = lock(&self.shards[index]);
+        usize::try_from(self.hasher.hash_one(key) % count)
+            .expect("the index is smaller than the shard count")
+    }
+
+    /// Counts a use of the key, or removes the key if it has expired.
+    fn use_key(&self, shard: &mut Shard, key: &Bytes) {
         shard.uses += 1;
         let now_used = shard.uses;
         let deadline = shard.entries.get_mut(key).and_then(|entry| {
@@ -753,7 +925,6 @@ impl Store {
             shard.remove(key);
             self.record(&[b"DEL", key]);
         }
-        shard
     }
 
     fn put_text(&self, shard: &mut Shard, key: &[u8], text: &[u8], deadline: Option<Millis>) {
@@ -781,6 +952,25 @@ impl Store {
             Expiry::At(ms) => u64::try_from(ms).unwrap_or(0).max(1),
         }
     }
+}
+
+/// Moves an item within one list. Unlike a pop and a push, this keeps the expiry
+/// of a list that has only one item.
+fn rotate(shard: &mut Shard, action: &ListMove) -> Result<Option<Bytes>, StoreError> {
+    let Some(list) = shard.list_mut(&action.source)? else {
+        return Ok(None);
+    };
+    let item = match action.from {
+        End::Left => list.pop_front(),
+        End::Right => list.pop_back(),
+    };
+    if let Some(item) = item.clone() {
+        match action.to {
+            End::Left => list.push_front(item),
+            End::Right => list.push_back(item),
+        }
+    }
+    Ok(item)
 }
 
 /// A poisoned lock means a bug left the data half changed, so stop rather than serve it.
@@ -907,7 +1097,7 @@ mod tests {
             let text = Bytes::from("x".repeat(usize::try_from(random >> 60).unwrap()));
             let soon = Expiry::In(i64::try_from(random >> 56).unwrap());
             // Errors for the wrong type are expected, and must change nothing.
-            match (random >> 20) % 12 {
+            match (random >> 20) % 15 {
                 0 => drop(store.set(&key, &text, None, None)),
                 1 => drop(store.set(&key, &text, Some(soon), None)),
                 2 => drop(store.delete(&key)),
@@ -917,6 +1107,16 @@ mod tests {
                 6 | 7 => drop(store.push(&key, End::Left, &[text.clone(), text])),
                 8 | 9 => drop(store.pop(&key, End::Right)),
                 10 => drop(store.evict_one()),
+                11 | 12 => drop(store.list_move(&ListMove {
+                    source: key,
+                    destination: Bytes::from(format!("k{}", (random >> 32) % 60)),
+                    from: End::Left,
+                    to: End::Right,
+                })),
+                13 => {
+                    let _ =
+                        store.list_remove(&key, 1 - i64::try_from(random >> 62).unwrap(), &text);
+                }
                 _ => drop(store.purge_expired()),
             }
             time.fetch_add(1, Ordering::Relaxed);
@@ -932,6 +1132,65 @@ mod tests {
         });
         assert!(store.make_room());
         assert_eq!((store.len(), store.memory_used()), (0, 0));
+        assert_consistent(&store);
+    }
+
+    fn list_move(source: &'static str, destination: &'static str, from: End, to: End) -> ListMove {
+        ListMove {
+            source: b(source),
+            destination: b(destination),
+            from,
+            to,
+        }
+    }
+
+    #[test]
+    fn moving_within_a_list_rotates_it_and_keeps_its_expiry() {
+        let (store, _) = store_at(1);
+        store.push(&b("l"), End::Right, &[b("1")]).unwrap();
+        store.expire(&b("l"), Expiry::In(500));
+        let rotate = list_move("l", "l", End::Left, End::Right);
+        assert_eq!(store.list_move(&rotate), Ok(Some(b("1"))));
+        assert_eq!(store.time_to_live(&b("l")), TimeToLive::Remaining(500));
+        store.push(&b("l"), End::Right, &[b("2"), b("3")]).unwrap();
+        assert_eq!(store.list_move(&rotate), Ok(Some(b("1"))));
+        assert_eq!(
+            store.range(&b("l"), 0, -1),
+            Ok(vec![b("2"), b("3"), b("1")])
+        );
+        assert_consistent(&store);
+    }
+
+    #[test]
+    fn opposite_moves_do_not_deadlock_or_lose_items() {
+        let store = Store::in_memory(16);
+        let keys = ["a", "b", "c", "d"];
+        for key in keys {
+            store
+                .push(&b(key), End::Left, &[b("1"), b("2"), b("3")])
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            for (i, source) in keys.into_iter().enumerate() {
+                let store = &store;
+                scope.spawn(move || {
+                    for round in 0..20_000 {
+                        let destination = keys[(i + round) % keys.len()];
+                        let action = list_move(source, destination, End::Left, End::Right);
+                        store.list_move(&action).unwrap();
+                    }
+                });
+            }
+        });
+        let mut items: Vec<_> = keys
+            .iter()
+            .flat_map(|key| store.range(&b(key), 0, -1).unwrap())
+            .collect();
+        items.sort();
+        assert_eq!(
+            items,
+            ["1", "1", "1", "1", "2", "2", "2", "2", "3", "3", "3", "3"].map(b)
+        );
         assert_consistent(&store);
     }
 

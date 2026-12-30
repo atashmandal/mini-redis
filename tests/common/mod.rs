@@ -64,12 +64,18 @@ impl Client {
 
     /// Skips the rest of the current reply line.
     pub async fn read_line(&mut self) {
-        while time::timeout(PATIENCE, self.0.read_u8())
-            .await
-            .expect("reply in time")
-            .expect("connection open")
-            != b'\n'
-        {}
+        self.read_text_line().await;
+    }
+
+    /// Reads the rest of the current reply line, without its line break.
+    pub async fn read_text_line(&mut self) -> String {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            let byte = time::timeout(PATIENCE, self.0.read_u8()).await;
+            line.push(byte.expect("reply in time").expect("connection open"));
+        }
+        line.truncate(line.len() - 2);
+        String::from_utf8(line).expect("text reply")
     }
 
     /// Reads until the server closes the connection.

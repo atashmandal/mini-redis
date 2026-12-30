@@ -1,20 +1,21 @@
 //! Turns parsed arguments into a command, and runs the commands that use the store.
 
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, time::Duration};
 
 use bytes::Bytes;
 
 use crate::{
     resp::Reply,
-    store::{Condition, End, Expiry, Store, StoreError, TimeToLive, parse_integer},
+    store::{Condition, End, Expiry, ListMove, Store, StoreError, TimeToLive, parse_integer},
 };
 
 /// How many bytes of an unknown name to repeat back in the error.
 const MAX_SHOWN_NAME: usize = 128;
 
 /// Every command name, used to tell a wrong argument count from an unknown command.
-const NAMES: [&str; 28] = [
+const NAMES: [&str; 31] = [
     "bgrewriteaof",
+    "blmove",
     "dbsize",
     "decr",
     "decrby",
@@ -26,9 +27,11 @@ const NAMES: [&str; 28] = [
     "incr",
     "incrby",
     "llen",
+    "lmove",
     "lpop",
     "lpush",
     "lrange",
+    "lrem",
     "persist",
     "pexpire",
     "pexpireat",
@@ -61,6 +64,13 @@ pub enum Command {
         channel: Bytes,
         /// The message.
         payload: Bytes,
+    },
+    /// Moves an item between lists, waiting for one if there is none.
+    BlockingMove {
+        /// What to move.
+        action: ListMove,
+        /// How long to wait, or `None` to wait for ever.
+        timeout: Option<Duration>,
     },
     /// Shortens the append-only log in the background.
     RewriteLog,
@@ -95,6 +105,8 @@ pub enum DataCommand {
     Pop(End, Bytes),
     LRange(Bytes, i64, i64),
     LLen(Bytes),
+    LMove(ListMove),
+    LRem(Bytes, i64, Bytes),
     Type(Bytes),
     DbSize,
 }
@@ -110,6 +122,10 @@ pub enum CommandError {
     Syntax,
     /// An argument should be a whole number.
     NotInteger,
+    /// The time to wait is not a number that can be used.
+    InvalidTimeout,
+    /// The time to wait is below zero.
+    NegativeTimeout,
     /// The expiry is zero, negative or too far away.
     InvalidExpiry(&'static str),
 }
@@ -123,6 +139,8 @@ impl fmt::Display for CommandError {
             }
             Self::Syntax => f.write_str("syntax error"),
             Self::NotInteger => f.write_str("value is not an integer or out of range"),
+            Self::InvalidTimeout => f.write_str("timeout is not a float or out of range"),
+            Self::NegativeTimeout => f.write_str("timeout is negative"),
             Self::InvalidExpiry(name) => write!(f, "invalid expire time in '{name}' command"),
         }
     }
@@ -151,6 +169,12 @@ impl Command {
                 return Ok(Self::Publish {
                     channel: channel.clone(),
                     payload: payload.clone(),
+                });
+            }
+            (b"blmove", [source, destination, from, to, timeout]) => {
+                return Ok(Self::BlockingMove {
+                    action: list_move(source, destination, from, to)?,
+                    timeout: wait_time(timeout)?,
                 });
             }
             (b"bgrewriteaof", []) => return Ok(Self::RewriteLog),
@@ -187,6 +211,12 @@ impl Command {
                 DataCommand::LRange(key.clone(), integer(start)?, integer(stop)?)
             }
             (b"llen", [key]) => DataCommand::LLen(key.clone()),
+            (b"lmove", [source, destination, from, to]) => {
+                DataCommand::LMove(list_move(source, destination, from, to)?)
+            }
+            (b"lrem", [key, limit, item]) => {
+                DataCommand::LRem(key.clone(), integer(limit)?, item.clone())
+            }
             (b"type", [key]) => DataCommand::Type(key.clone()),
             (b"dbsize", []) => DataCommand::DbSize,
 
@@ -209,6 +239,38 @@ pub(crate) fn shown_name(name: &[u8]) -> String {
 
 fn integer(arg: &Bytes) -> Result<i64, CommandError> {
     parse_integer(arg).ok_or(CommandError::NotInteger)
+}
+
+fn list_move(
+    source: &Bytes,
+    destination: &Bytes,
+    from: &Bytes,
+    to: &Bytes,
+) -> Result<ListMove, CommandError> {
+    let end = |arg: &Bytes| match arg.to_ascii_lowercase().as_slice() {
+        b"left" => Ok(End::Left),
+        b"right" => Ok(End::Right),
+        _ => Err(CommandError::Syntax),
+    };
+    Ok(ListMove {
+        source: source.clone(),
+        destination: destination.clone(),
+        from: end(from)?,
+        to: end(to)?,
+    })
+}
+
+/// Parses a time to wait in seconds, which may have a fraction. Zero means for ever.
+fn wait_time(arg: &Bytes) -> Result<Option<Duration>, CommandError> {
+    let seconds: f64 = std::str::from_utf8(arg)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or(CommandError::InvalidTimeout)?;
+    if seconds < 0.0 {
+        return Err(CommandError::NegativeTimeout);
+    }
+    let time = Duration::try_from_secs_f64(seconds).map_err(|_| CommandError::InvalidTimeout)?;
+    Ok((!time.is_zero()).then_some(time))
 }
 
 fn seconds_to_ms(seconds: i64, command: &'static str) -> Result<i64, CommandError> {
@@ -263,7 +325,9 @@ impl DataCommand {
             | Self::Expire(..)
             | Self::Persist(_)
             | Self::Push(..)
-            | Self::Pop(..) => true,
+            | Self::Pop(..)
+            | Self::LMove(_)
+            | Self::LRem(..) => true,
             Self::Get(_)
             | Self::Exists(_)
             | Self::Ttl(_)
@@ -287,13 +351,8 @@ impl DataCommand {
     /// see some of them changed before the rest.
     #[must_use]
     pub fn execute(self, store: &Store) -> Reply {
-        self.try_execute(store).unwrap_or_else(|error| {
-            let code = match error {
-                StoreError::WrongType => "WRONGTYPE",
-                StoreError::NotInteger | StoreError::Overflow => "ERR",
-            };
-            Reply::Error(format!("{code} {error}"))
-        })
+        self.try_execute(store)
+            .unwrap_or_else(|error| store_error(&error))
     }
 
     fn try_execute(self, store: &Store) -> Result<Reply, StoreError> {
@@ -325,11 +384,22 @@ impl DataCommand {
                 let items = store.range(&key, start, stop)?;
                 Reply::Array(items.into_iter().map(Reply::Bulk).collect())
             }
+            Self::LMove(action) => bulk_or_null(store.list_move(&action)?),
+            Self::LRem(key, limit, item) => count(store.list_remove(&key, limit, &item)?),
             Self::LLen(key) => count(store.list_len(&key)?),
             Self::Type(key) => Reply::Simple(store.type_name(&key)),
             Self::DbSize => count(store.len()),
         })
     }
+}
+
+/// Converts a store error to a reply.
+pub(crate) fn store_error(error: &StoreError) -> Reply {
+    let code = match error {
+        StoreError::WrongType => "WRONGTYPE",
+        StoreError::NotInteger | StoreError::Overflow => "ERR",
+    };
+    Reply::Error(format!("{code} {error}"))
 }
 
 fn bulk_or_null(value: Option<Bytes>) -> Reply {
@@ -388,9 +458,16 @@ mod tests {
     #[test]
     fn every_listed_name_is_a_real_command() {
         for name in NAMES {
-            let parses = ["", " 1", " 1 2", " 1 2 3"]
-                .iter()
-                .any(|args| parse(&format!("{name}{args}")).is_ok());
+            let parses = [
+                "",
+                " 1",
+                " 1 2",
+                " 1 2 3",
+                " 1 2 LEFT right",
+                " 1 2 LEFT right 0",
+            ]
+            .iter()
+            .any(|args| parse(&format!("{name}{args}")).is_ok());
             assert!(parses, "{name}");
         }
     }
@@ -402,6 +479,17 @@ mod tests {
             parse(&"x".repeat(10_000)),
             Err(CommandError::Unknown("x".repeat(128)))
         );
+    }
+
+    #[test]
+    fn wait_times() {
+        let parse = |text: &'static str| wait_time(&Bytes::from_static(text.as_bytes()));
+        assert_eq!(parse("0"), Ok(None));
+        assert_eq!(parse("0.25"), Ok(Some(Duration::from_millis(250))));
+        assert_eq!(parse("-1"), Err(CommandError::NegativeTimeout));
+        for bad in ["", "x", "nan", "inf", "1e300"] {
+            assert_eq!(parse(bad), Err(CommandError::InvalidTimeout), "{bad:?}");
+        }
     }
 
     #[test]
