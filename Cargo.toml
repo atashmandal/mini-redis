@@ -1,6 +1,6 @@
 [package]
 name = "shardis"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.86"
 description = "An in-memory key-value server that speaks the Redis protocol, with sharded locks and crash recovery"
