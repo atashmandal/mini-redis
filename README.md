@@ -4,7 +4,7 @@ An in-memory key-value server in Rust that speaks the Redis protocol, so `redis-
 and `redis-benchmark` work with it. Data survives a crash through an append-only log.
 
 ```bash
-cargo install --git https://github.com/atashmandal/shardis
+cargo install shardis
 shardis                          # listens on 127.0.0.1:6380
 redis-cli -p 6380 SET greeting hello EX 60
 redis-cli -p 6380 GET greeting
