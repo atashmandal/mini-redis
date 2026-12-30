@@ -9,7 +9,13 @@ redis-cli -p 6380 SET greeting hello EX 60
 redis-cli -p 6380 GET greeting
 ```
 
-Options: `--port`, `--shards`, `--log <file>`, `--no-log`. See `--help`.
+Options: `--port`, `--shards`, `--log <file>`, `--no-log`, `--max-memory`, `--eviction`. See `--help`.
+
+To use it as a cache that never outgrows a set size:
+
+```bash
+cargo run --release -- --max-memory 100mb --eviction allkeys-lru
+```
 
 ## Commands
 
@@ -44,13 +50,17 @@ flowchart LR
   server from starting, because skipping it would silently lose data.
 - **Log rewriting.** Once the log passes 64 MiB and has doubled since the last rewrite,
   it is replaced by a shorter one. Clients pause only while the data is copied in memory.
+- **Memory limit.** All data is held in memory, with no limit unless `--max-memory` is set. When
+  it is full, the server either refuses commands that store more (`noeviction`, the default)
+  or removes keys (`allkeys-lru`). To pick one, it compares five random keys in a random shard
+  and removes the least recently used, so it does not have to keep every key in order of use.
 - **Slow subscribers** are disconnected after 1,024 waiting messages, so they cannot use
   up the server's memory.
 
 ## Performance
 
-See [BENCHMARKS.md](BENCHMARKS.md). With 8 threads, 16 locks handled 9.5 times as many
-operations as one lock (5.15M against 0.54M per second, measured without the network).
+See [BENCHMARKS.md](BENCHMARKS.md). With 8 threads, 16 locks handled about 8 times as many
+operations as one lock (4.14M against 0.51M per second, measured without the network).
 
 ## Limits
 
@@ -58,6 +68,9 @@ operations as one lock (5.15M against 0.54M per second, measured without the net
   are lost, normally a few milliseconds' worth. A power cut can lose about a second. These are
   estimates from the design, not measurements.
 - If a write to the log fails, the server refuses further changes until it is restarted.
+- Memory use is an estimate, and one command can go over the limit. In tests with a 100 MB limit
+  the process grew by 114 to 120 MB. Network buffers and the copy made during a log rewrite
+  come on top.
 - If the disk cannot keep up, the queue fills and clients wait.
 - Commands on several keys, such as `DEL a b`, are not atomic.
 - Two servers must not share a log file. Nothing prevents this if their ports differ.

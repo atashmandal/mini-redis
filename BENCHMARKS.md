@@ -10,21 +10,25 @@ The load generator ran on the same machine, and speeds varied noticeably between
 
 | Threads | Shards | Log | Million operations per second |
 |---|---|---|---|
-| 1 | 1 | no | 1.21 (0.85 to 1.30) |
-| 8 | 1 | no | 0.54 (0.38 to 0.57) |
-| 1 | 16 | no | 1.30 (0.72 to 1.34) |
-| 8 | 16 | no | **5.15** (2.98 to 5.53) |
-| 1 | 1 | yes | 0.72 (0.62 to 0.87) |
-| 8 | 1 | yes | 0.35 (0.31 to 0.40) |
-| 1 | 16 | yes | 0.71 (0.64 to 0.88) |
-| 8 | 16 | yes | **3.15** (2.60 to 4.07) |
+| 1 | 1 | no | 1.13 (1.08 to 1.23) |
+| 8 | 1 | no | 0.51 (0.46 to 0.52) |
+| 1 | 16 | no | 1.15 (1.10 to 1.23) |
+| 8 | 16 | no | **4.14** (3.95 to 4.65) |
+| 1 | 1 | yes | 0.93 (0.91 to 0.95) |
+| 8 | 1 | yes | 0.40 (0.37 to 0.40) |
+| 1 | 16 | yes | 0.90 (0.79 to 0.96) |
+| 8 | 16 | yes | **2.59** (2.36 to 2.84) |
 
 With one lock, 8 threads are slower than 1, because they spend their time waiting for each other.
+
+These are for the version with the memory limit. Before it, the 8-thread, 16-shard medians were
+4.45 to 5.15 without the log and 3.15 to 3.85 with it, so tracking memory and key use may cost some
+speed. Runs vary too much to give an exact figure.
 
 ## Over the network, next to Redis
 
 `redis-benchmark -t set,get,incr -r 100000 -d 64 -c 50`, both logging with a disk sync every
-second. Median requests per second of 3 runs.
+second. Median requests per second of 3 runs, measured before the memory limit was added.
 
 | Command | Pipeline | mini-redis | Redis 5.0.14 |
 |---|---|---|---|
@@ -38,3 +42,14 @@ second. Median requests per second of 3 runs.
 **This does not show that mini-redis is faster than Redis.** The Redis here is an old, unofficial
 Windows build. It also does far more, and writes its log before replying, which mini-redis does not.
 Without pipelining, both are probably limited by the network and the load generator.
+
+## Memory limit
+
+Growth in the process's memory, against the server's own estimate, with `--no-log`.
+
+| Data | Real | Estimate |
+|---|---|---|
+| 300,000 keys, 10-byte values | 102.6 MB | 92.1 MB |
+| The same, with an expiry | 126.2 MB | 115.0 MB |
+| 2,000,000 keys of 100 bytes written, limit 100 MB | 114.4 MB | 100 MB |
+| 1,000,000 keys of 100 bytes with an expiry written, limit 100 MB | 120.1 MB | 100 MB |
